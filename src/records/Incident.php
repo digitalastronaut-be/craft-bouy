@@ -39,7 +39,8 @@ use digitalastronaut\craftbouy\helpers\Table;
  * @property int $occurrenceCount
  * @property string $firstOccurredAt
  * @property string $lastOccurredAt
- * @property string|null $resolvedAt Null means unresolved; see `IncidentsService::setResolved()`.
+ * @property string|null $resolvedAt Non-null only while `$resolutionStatus` is `IncidentsService::RESOLUTION_STATUS_RESOLVED`; see `IncidentsService::setResolutionStatus()`.
+ * @property string $resolutionStatus One of `IncidentsService::RESOLUTION_STATUSES` — Unresolved/Resolved/Ignored.
  * @property string $dateCreated
  * @property string $dateUpdated
  * @property string $uid

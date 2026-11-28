@@ -22,16 +22,28 @@ use digitalastronaut\craftbouy\records\ResponseTimeBucket;
 
 use DateTime;
 use DateTimeZone;
+use InvalidArgumentException;
 use yii\db\Expression;
 
 /**
  * Class ResponseTimeService
  *
- * Aggregates real visitor request timings into fixed-width time buckets
- * rather than storing one row per request — the structural fix for
- * response-time data being able to "get really out of hand": a bucket's
- * row count is bounded by *time* (one row per `BUCKET_MINUTES` window,
- * regardless of how many requests land in it), never by traffic volume.
+ * Aggregates timing samples into fixed-width time buckets rather than
+ * storing one row per request — the structural fix for this data being
+ * able to "get really out of hand": a bucket's row count is bounded by
+ * *time* (one row per `BUCKET_MINUTES` window, per leg, per source),
+ * regardless of how much traffic lands in it.
+ *
+ * A single page view now reports a whole breakdown rather than one
+ * opaque duration — see {@see LEG_BIN_EDGES_MS} for what each `leg`
+ * means — and the same bucket shape carries both real-visitor samples
+ * (`source = 'rum'`, from the browser beacon `RumController` collects)
+ * and Harbour's own synthetic probe samples (`source = 'synthetic'`).
+ * `source = 'serverSide'` is frozen history only — the PHP-side
+ * `Application::EVENT_AFTER_REQUEST` hook that used to write here
+ * directly now only stamps a `Server-Timing` response header instead
+ * (see `PluginTrait::registerResponseTimeTracking()`), so nothing writes
+ * that source going forward.
  *
  * @author      Digitalastronaut
  * @package     Bouy
@@ -41,16 +53,55 @@ class ResponseTimeService extends Component {
     public const BUCKET_MINUTES = 5;
 
     /**
-     * Upper bound (ms, exclusive) of each histogram bin except the last,
-     * which is open-ended — e.g. with these edges, bin 0 is "<50ms", bin 1
-     * is "50-99ms", ..., and the final bin is ">=5000ms". Fixed and shared
-     * with Harbour's interpretation of `getReportForRange()`'s `histogram`
-     * arrays, so don't resize this without also widening/narrowing the matching
-     * `binXCount` columns on both plugins' bucket tables.
-     *
-     * @var int[]
+     * Fixed bin-column width every leg's histogram shares
+     * (`bin0Count`..`bin{N-1}Count`) — see `LEG_BIN_EDGES_MS`, each of
+     * which has exactly `BIN_COUNT - 1` edges.
      */
-    public const BIN_EDGES_MS = [50, 100, 200, 300, 500, 1000, 2000, 5000];
+    public const BIN_COUNT = 9;
+
+    /**
+     * Upper bound (ms, exclusive) of each histogram bin except the last,
+     * which is open-ended, keyed by `leg` — e.g. with `ttfb`'s edges, bin
+     * 0 is "<50ms", bin 1 is "50-99ms", ..., and the final bin is
+     * ">=5000ms". DNS/TCP/TLS live in a much faster range than a full
+     * page load, so each leg gets its own edges rather than sharing one
+     * scale that would leave the fast legs with no useful resolution.
+     * `appServer` keeps the exact edges the old single-metric
+     * `BIN_EDGES_MS` used, since it's the same measurement (PHP wall-clock
+     * time) under a new name. `cacheHit` isn't really a duration — bin 0
+     * ("<1") is a cache miss, bin 1 ("1-1") is a cache hit, the rest are
+     * never populated — but it reuses the same fixed-width machinery so
+     * `avgMs` on that leg's bucket (a 0/1 average) comes out as the cache
+     * hit *ratio* for free.
+     *
+     * Fixed and shared with Harbour's interpretation of
+     * `getReportForRange()`'s `histogram` arrays, so don't resize any of
+     * these without also widening/narrowing `BIN_COUNT` and the matching
+     * `binXCount` columns on Bouy's bucket table.
+     *
+     * @var array<string, int[]>
+     */
+    public const LEG_BIN_EDGES_MS = [
+        'dns' => [5, 10, 20, 50, 100, 200, 500, 1000],
+        'tcp' => [5, 10, 20, 50, 100, 200, 500, 1000],
+        'tls' => [5, 10, 20, 50, 100, 200, 500, 1000],
+        'ttfb' => [50, 100, 200, 300, 500, 1000, 2000, 5000],
+        'download' => [10, 25, 50, 100, 250, 500, 1000, 2500],
+        'domProcessing' => [50, 100, 250, 500, 1000, 2000, 4000, 8000],
+        'fullLoad' => [50, 100, 200, 300, 500, 1000, 2000, 5000],
+        'appServer' => [50, 100, 200, 300, 500, 1000, 2000, 5000],
+        'cacheHit' => [1, 2, 3, 4, 5, 6, 7, 8],
+    ];
+
+    /**
+     * Default leg/source `ResponseTimesController` reports on when the
+     * caller doesn't specify its own — `fullLoad`/`rum` is the closest
+     * thing to what the old single-metric endpoint reported (a whole
+     * page view's duration), just sourced from real visitors instead of
+     * only PHP's own wall-clock time.
+     */
+    public const DEFAULT_LEG = 'fullLoad';
+    public const DEFAULT_SOURCE = 'rum';
 
     /**
      * Default window `ResponseTimesController` reports over when the
@@ -64,24 +115,32 @@ class ResponseTimeService extends Component {
     private const HOURLY_RETENTION_DAYS = 14;
 
     /**
+     * @param string $leg One of `LEG_BIN_EDGES_MS`'s keys.
+     * @param string $source `'rum'`, `'synthetic'`, or (historical only) `'serverSide'`.
      * @param int $durationMs
      * @return void
      */
-    public function recordRequest(int $durationMs): void {
+    public function recordLeg(string $leg, string $source, int $durationMs): void {
+        if (!isset(self::LEG_BIN_EDGES_MS[$leg])) {
+            throw new InvalidArgumentException("Unknown response-time leg: {$leg}");
+        }
+
         $bucketStart = Db::prepareDateForDb($this->floorToResolution(DateTimeHelper::currentUTCDateTime(), self::BUCKET_MINUTES));
-        $binIndex = $this->binIndexFor($durationMs);
+        $binIndex = $this->binIndexFor($leg, $durationMs);
         $binColumn = "bin{$binIndex}Count";
 
         $insert = [
             'bucketStart' => $bucketStart,
             'resolutionMinutes' => self::BUCKET_MINUTES,
+            'leg' => $leg,
+            'source' => $source,
             'sampleCount' => 1,
             'totalMs' => $durationMs,
             'minMs' => $durationMs,
             'maxMs' => $durationMs,
         ];
 
-        foreach (range(0, \count(self::BIN_EDGES_MS)) as $i) {
+        foreach (range(0, self::BIN_COUNT - 1) as $i) {
             $insert["bin{$i}Count"] = 0;
         }
         $insert[$binColumn] = 1;
@@ -100,26 +159,33 @@ class ResponseTimeService extends Component {
     }
 
     /**
-     * Reports over an arbitrary `[$start, $end)` window — the display
-     * resolution is picked automatically from how old `$start` is, using
-     * the exact same cutoffs storage already rolls up at
-     * (`RAW_RETENTION_HOURS`/`HOURLY_RETENTION_DAYS`), so a caller never
-     * has to know which tier a given range actually lives in. Rows at
-     * finer resolutions than the chosen one are merged on the fly — the
-     * same arithmetic `rollup()` persists, just not written back — and
-     * every window in range gets a zero-filled point even where no
-     * request ever landed, so a chart never has to treat "no data" as a
-     * missing point.
+     * Reports over an arbitrary `[$start, $end)` window for one
+     * `$leg`/`$source` pair — the display resolution is picked
+     * automatically from how old `$start` is, using the exact same
+     * cutoffs storage already rolls up at (`RAW_RETENTION_HOURS`/
+     * `HOURLY_RETENTION_DAYS`), so a caller never has to know which tier
+     * a given range actually lives in. Rows at finer resolutions than the
+     * chosen one are merged on the fly — the same arithmetic `rollup()`
+     * persists, just not written back — and every window in range gets a
+     * zero-filled point even where no sample ever landed, so a chart
+     * never has to treat "no data" as a missing point.
      *
+     * @param string $leg
+     * @param string $source
      * @param DateTime $start
      * @param DateTime $end
-     * @return array{resolutionMinutes: int, points: array<int, array{bucketStart: string, sampleCount: int, avgMs: int, minMs: int, maxMs: int, histogram: int[]}>}
+     * @return array{resolutionMinutes: int, binEdgesMs: int[], points: array<int, array{bucketStart: string, sampleCount: int, avgMs: int, minMs: int, maxMs: int, histogram: int[]}>}
      */
-    public function getReportForRange(DateTime $start, DateTime $end): array {
+    public function getReportForRange(string $leg, string $source, DateTime $start, DateTime $end): array {
+        if (!isset(self::LEG_BIN_EDGES_MS[$leg])) {
+            throw new InvalidArgumentException("Unknown response-time leg: {$leg}");
+        }
+
         $resolution = $this->resolutionFor($start);
 
         $rows = ResponseTimeBucket::find()
-            ->where(['>=', 'bucketStart', Db::prepareDateForDb($start)])
+            ->where(['leg' => $leg, 'source' => $source])
+            ->andWhere(['>=', 'bucketStart', Db::prepareDateForDb($start)])
             ->andWhere(['<', 'bucketStart', Db::prepareDateForDb($end)])
             ->all();
 
@@ -140,12 +206,103 @@ class ResponseTimeService extends Component {
                 'maxMs' => $merged['maxMs'],
                 'histogram' => array_map(
                     static fn(int $i): int => $merged["bin{$i}Count"],
-                    range(0, \count(self::BIN_EDGES_MS)),
+                    range(0, self::BIN_COUNT - 1),
                 ),
             ];
         }
 
-        return ['resolutionMinutes' => $resolution, 'points' => $points];
+        return ['resolutionMinutes' => $resolution, 'binEdgesMs' => self::LEG_BIN_EDGES_MS[$leg], 'points' => $points];
+    }
+
+    /**
+     * One merged summary over `[$start, $end)` for one `$leg`/`$source`
+     * pair — average plus three percentile estimates, collapsed to a
+     * single window rather than `getReportForRange()`'s own time series.
+     * Cheap enough (one indexed query plus an in-PHP merge, no outbound
+     * calls) to fold into `StatusService::getReport()`'s own payload on
+     * every poll, so Harbour's element-index "Average response time"
+     * column never has to make a live per-row call just to show it.
+     *
+     * Percentiles are estimated by linear interpolation across
+     * `LEG_BIN_EDGES_MS[$leg]`'s fixed bins (see `percentile()`) — no raw
+     * per-request duration is ever stored, only these bucketed counts, so
+     * an exact percentile doesn't exist to compute. Close enough for a
+     * glance-able summary, not meant for anything needing an exact value.
+     *
+     * Assumes the whole range lives at one resolution tier — true by
+     * construction for any range entirely within `RAW_RETENTION_HOURS`
+     * (or entirely past it), the same assumption `getReportForRange()`
+     * already makes; nothing here guards against a range straddling a
+     * rollup boundary, since nothing calls this with one.
+     *
+     * @param string $leg
+     * @param string $source
+     * @param DateTime $start
+     * @param DateTime $end
+     * @return array{sampleCount: int, avgMs: int, p50Ms: int, p90Ms: int, p99Ms: int}
+     */
+    public function summaryForRange(string $leg, string $source, DateTime $start, DateTime $end): array {
+        if (!isset(self::LEG_BIN_EDGES_MS[$leg])) {
+            throw new InvalidArgumentException("Unknown response-time leg: {$leg}");
+        }
+
+        $rows = ResponseTimeBucket::find()
+            ->where(['leg' => $leg, 'source' => $source, 'resolutionMinutes' => $this->resolutionFor($start)])
+            ->andWhere(['>=', 'bucketStart', Db::prepareDateForDb($start)])
+            ->andWhere(['<', 'bucketStart', Db::prepareDateForDb($end)])
+            ->all();
+
+        $merged = $this->mergeRows($rows);
+        $binEdges = self::LEG_BIN_EDGES_MS[$leg];
+        $histogram = array_map(static fn(int $i): int => $merged["bin{$i}Count"], range(0, self::BIN_COUNT - 1));
+
+        return [
+            'sampleCount' => $merged['sampleCount'],
+            'avgMs' => $merged['sampleCount'] > 0 ? (int) round($merged['totalMs'] / $merged['sampleCount']) : 0,
+            'p50Ms' => $this->percentile($binEdges, $histogram, $merged['sampleCount'], 0.5),
+            'p90Ms' => $this->percentile($binEdges, $histogram, $merged['sampleCount'], 0.9),
+            'p99Ms' => $this->percentile($binEdges, $histogram, $merged['sampleCount'], 0.99),
+        ];
+    }
+
+    /**
+     * Linear-interpolated percentile estimate from a fixed-width
+     * histogram — walks `$histogram` until the cumulative count first
+     * reaches the target rank, then interpolates within that bin's own
+     * edges. The last bin is open-ended (no upper edge — see
+     * `LEG_BIN_EDGES_MS`), so a percentile landing there reports that
+     * bin's lower edge as a floor estimate rather than guessing how far
+     * past it the real value sits.
+     *
+     * @param int[] $binEdgesMs Upper bound (ms) of every bin except the last — `BIN_COUNT - 1` edges.
+     * @param int[] $histogram `BIN_COUNT` per-bin counts, same order as `$binEdgesMs` plus one open-ended bin.
+     * @param int $totalCount
+     * @param float $p Between 0 and 1.
+     * @return int
+     */
+    private function percentile(array $binEdgesMs, array $histogram, int $totalCount, float $p): int {
+        if ($totalCount === 0) return 0;
+
+        $target = $p * $totalCount;
+        $cumulative = 0;
+        $lowerEdge = 0;
+
+        foreach ($histogram as $i => $count) {
+            $upperEdge = $binEdgesMs[$i] ?? null;
+
+            if ($cumulative + $count >= $target) {
+                if ($count === 0 || $upperEdge === null) return $lowerEdge;
+
+                $fraction = ($target - $cumulative) / $count;
+
+                return (int) round($lowerEdge + $fraction * ($upperEdge - $lowerEdge));
+            }
+
+            $cumulative += $count;
+            $lowerEdge = $upperEdge ?? $lowerEdge;
+        }
+
+        return $lowerEdge;
     }
 
     /**
@@ -194,7 +351,8 @@ class ResponseTimeService extends Component {
 
     /**
      * Merges raw (`BUCKET_MINUTES`-wide) buckets older than
-     * `RAW_RETENTION_HOURS` into hourly buckets, one per enclosing hour.
+     * `RAW_RETENTION_HOURS` into hourly buckets, one per enclosing hour
+     * per (leg, source) pair.
      *
      * @return int Number of raw rows consumed.
      */
@@ -208,9 +366,9 @@ class ResponseTimeService extends Component {
 
     /**
      * Merges hourly buckets older than `HOURLY_RETENTION_DAYS` into daily
-     * buckets, one per enclosing UTC day. Daily buckets are never rolled
-     * up further or pruned — one row per day is negligible even after
-     * years of history.
+     * buckets, one per enclosing UTC day per (leg, source) pair. Daily
+     * buckets are never rolled up further or pruned — one row per
+     * day/leg/source is negligible even after years of history.
      *
      * @return int Number of hourly rows consumed.
      */
@@ -225,9 +383,11 @@ class ResponseTimeService extends Component {
     /**
      * Merges every `$fromResolution` row older than `$cutoff` into
      * coarser `$toResolution` rows, grouped by their enclosing
-     * `$toResolution`-wide window. One transaction per window, so an
-     * interrupted run just leaves the remaining windows for next time
-     * rather than losing or double-counting anything.
+     * `$toResolution`-wide window *and* by (leg, source) — rows for
+     * different legs or sources must never be merged into one another.
+     * One transaction per (window, leg, source), so an interrupted run
+     * just leaves the remaining ones for next time rather than losing or
+     * double-counting anything.
      *
      * @param int $fromResolution
      * @param int $toResolution
@@ -240,21 +400,26 @@ class ResponseTimeService extends Component {
             ->andWhere(['<', 'bucketStart', $cutoff])
             ->all();
 
-        $rowsByWindow = [];
+        $rowsByGroup = [];
         foreach ($rows as $row) {
-            $rowsByWindow[$this->windowStartForRow($row, $toResolution)][] = $row;
+            $windowStart = $this->windowStartForRow($row, $toResolution);
+            $rowsByGroup[$windowStart][$row->leg][$row->source][] = $row;
         }
 
         $consumed = 0;
 
-        foreach ($rowsByWindow as $windowStart => $windowRows) {
-            Craft::$app->getDb()->transaction(function() use ($windowStart, $toResolution, $windowRows): void {
-                $this->mergeIntoBucket($windowStart, $toResolution, $windowRows);
+        foreach ($rowsByGroup as $windowStart => $byLeg) {
+            foreach ($byLeg as $leg => $bySource) {
+                foreach ($bySource as $source => $windowRows) {
+                    Craft::$app->getDb()->transaction(function() use ($windowStart, $toResolution, $leg, $source, $windowRows): void {
+                        $this->mergeIntoBucket($windowStart, $toResolution, $leg, $source, $windowRows);
 
-                ResponseTimeBucket::deleteAll(['id' => array_map(static fn(ResponseTimeBucket $row): int => $row->id, $windowRows)]);
-            });
+                        ResponseTimeBucket::deleteAll(['id' => array_map(static fn(ResponseTimeBucket $row): int => $row->id, $windowRows)]);
+                    });
 
-            $consumed += \count($windowRows);
+                    $consumed += \count($windowRows);
+                }
+            }
         }
 
         return $consumed;
@@ -262,16 +427,18 @@ class ResponseTimeService extends Component {
 
     /**
      * Upserts the merge of `$rows` as a single `$resolutionMinutes` row
-     * starting at `$bucketStart` — adding into whatever's already there
-     * for that window rather than overwriting it, the same
-     * read-modify-write-free shape `recordRequest()` uses.
+     * starting at `$bucketStart` for `$leg`/`$source` — adding into
+     * whatever's already there for that window rather than overwriting
+     * it, the same read-modify-write-free shape `recordLeg()` uses.
      *
      * @param string $bucketStart
      * @param int $resolutionMinutes
+     * @param string $leg
+     * @param string $source
      * @param ResponseTimeBucket[] $rows
      * @return void
      */
-    private function mergeIntoBucket(string $bucketStart, int $resolutionMinutes, array $rows): void {
+    private function mergeIntoBucket(string $bucketStart, int $resolutionMinutes, string $leg, string $source, array $rows): void {
         $merged = $this->mergeRows($rows);
 
         $update = [
@@ -281,7 +448,7 @@ class ResponseTimeService extends Component {
             'maxMs' => new Expression('GREATEST([[maxMs]], :maxMs)', [':maxMs' => $merged['maxMs']]),
         ];
 
-        foreach (range(0, \count(self::BIN_EDGES_MS)) as $i) {
+        foreach (range(0, self::BIN_COUNT - 1) as $i) {
             $update["bin{$i}Count"] = new Expression("[[bin{$i}Count]] + :bin{$i}Count", [":bin{$i}Count" => $merged["bin{$i}Count"]]);
         }
 
@@ -290,6 +457,8 @@ class ResponseTimeService extends Component {
             array_merge([
                 'bucketStart' => $bucketStart,
                 'resolutionMinutes' => $resolutionMinutes,
+                'leg' => $leg,
+                'source' => $source,
             ], $merged),
             $update,
         )->execute();
@@ -314,7 +483,7 @@ class ResponseTimeService extends Component {
             'maxMs' => PHP_INT_MIN,
         ];
 
-        foreach (range(0, \count(self::BIN_EDGES_MS)) as $i) {
+        foreach (range(0, self::BIN_COUNT - 1) as $i) {
             $merged["bin{$i}Count"] = 0;
         }
 
@@ -324,7 +493,7 @@ class ResponseTimeService extends Component {
             $merged['minMs'] = min($merged['minMs'], $row->minMs);
             $merged['maxMs'] = max($merged['maxMs'], $row->maxMs);
 
-            foreach (range(0, \count(self::BIN_EDGES_MS)) as $i) {
+            foreach (range(0, self::BIN_COUNT - 1) as $i) {
                 $merged["bin{$i}Count"] += (int) $row->getAttribute("bin{$i}Count");
             }
         }
@@ -376,15 +545,16 @@ class ResponseTimeService extends Component {
     }
 
     /**
+     * @param string $leg
      * @param int $durationMs
-     * @return int Index into `BIN_EDGES_MS` (plus one for the open-ended
-     *             final bin) that `$durationMs` falls into.
+     * @return int Index into `LEG_BIN_EDGES_MS[$leg]` (plus one for the
+     *             open-ended final bin) that `$durationMs` falls into.
      */
-    private function binIndexFor(int $durationMs): int {
-        foreach (self::BIN_EDGES_MS as $i => $edge) {
+    private function binIndexFor(string $leg, int $durationMs): int {
+        foreach (self::LEG_BIN_EDGES_MS[$leg] as $i => $edge) {
             if ($durationMs < $edge) return $i;
         }
 
-        return \count(self::BIN_EDGES_MS);
+        return self::BIN_COUNT - 1;
     }
 }

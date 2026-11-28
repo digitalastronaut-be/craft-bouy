@@ -16,7 +16,9 @@ use craft\web\Controller;
 use craft\web\Response;
 
 use digitalastronaut\craftbouy\Bouy;
+use digitalastronaut\craftbouy\services\IncidentsService;
 
+use yii\web\BadRequestHttpException;
 use yii\web\NotFoundHttpException;
 use yii\web\UnauthorizedHttpException;
 
@@ -25,10 +27,10 @@ use yii\web\UnauthorizedHttpException;
  *
  * Reachable at `actions/bouy/incidents` by Harbour only — not a CP page,
  * so it's gated by the shared API key rather than a Craft user
- * permission, same as `StatusController`. `actionResolve()` is the one
- * exception to this plugin's otherwise read-only relationship with
- * Harbour — see `PollingService` on the Harbour side for the rest, which
- * only ever reads.
+ * permission, same as `StatusController`. `actionSetResolutionStatus()`
+ * is the one exception to this plugin's otherwise read-only relationship
+ * with Harbour — see `PollingService` on the Harbour side for the rest,
+ * which only ever reads.
  *
  * @author      Digitalastronaut
  * @package     Bouy
@@ -36,7 +38,7 @@ use yii\web\UnauthorizedHttpException;
  */
 class IncidentsController extends Controller {
     public $defaultAction = 'index';
-    protected array|int|bool $allowAnonymous = ['index', 'resolve'];
+    protected array|int|bool $allowAnonymous = ['index', 'set-resolution-status'];
 
     /**
      * @return Response
@@ -51,14 +53,15 @@ class IncidentsController extends Controller {
     }
 
     /**
-     * Marks an incident resolved or unresolved — called by Harbour's
-     * "Resolve"/"Unresolve" action (`MonitorsController::actionResolveIncident()`).
+     * Sets an incident's resolution status — called by Harbour's
+     * resolution-status dropdown (`MonitorsController::actionSetIncidentStatus()`).
      *
      * @return Response
      * @throws UnauthorizedHttpException
+     * @throws BadRequestHttpException
      * @throws NotFoundHttpException
      */
-    public function actionResolve(): Response {
+    public function actionSetResolutionStatus(): Response {
         if (!Bouy::getInstance()->getApiKey()->isValid($this->_bearerToken())) {
             throw new UnauthorizedHttpException('Invalid or missing API key.');
         }
@@ -66,9 +69,13 @@ class IncidentsController extends Controller {
         $this->requirePostRequest();
 
         $fingerprint = (string) $this->request->getRequiredBodyParam('fingerprint');
-        $resolved = (bool) $this->request->getBodyParam('resolved', true);
+        $resolutionStatus = (string) $this->request->getRequiredBodyParam('resolutionStatus');
 
-        if (!Bouy::getInstance()->getIncidents()->setResolved($fingerprint, $resolved)) {
+        if (!in_array($resolutionStatus, IncidentsService::RESOLUTION_STATUSES, true)) {
+            throw new BadRequestHttpException("Unknown resolution status: {$resolutionStatus}");
+        }
+
+        if (!Bouy::getInstance()->getIncidents()->setResolutionStatus($fingerprint, $resolutionStatus)) {
             throw new NotFoundHttpException('Incident not found.');
         }
 

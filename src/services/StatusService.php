@@ -38,10 +38,20 @@ use DateTime;
  */
 class StatusService extends Component {
     /**
+     * Rolling window `uptime.percent` (below) is computed over — a
+     * standard SLA reporting period, long enough that one brief blip
+     * doesn't swing it much.
+     */
+    private const UPTIME_WINDOW_DAYS = 30;
+
+    /**
      * @return array
      */
     public function getReport(): array {
         $updates = Craft::$app->getUpdates()->getUpdates(false);
+        $now = new DateTime();
+
+        $this->recordMaintenanceEvents();
 
         return [
             'site' => [
@@ -60,7 +70,26 @@ class StatusService extends Component {
             // `PackagesService`'s own docblock); it's served on demand
             // from `actions/bouy/packages` instead.
             'packages' => Bouy::getInstance()->getPackages()->getSummaryCounts(),
-            'checkedAt' => (new DateTime())->format(DateTime::ATOM),
+            // Bouy's own daily-cron-cached row (`PlatformService::
+            // refresh()`) — a local DB read, same as `packages` above, so
+            // this costs nothing extra per poll either.
+            'platform' => Bouy::getInstance()->getPlatform()->getReport(),
+            // A fixed recent window rather than "since ever" — see
+            // `ResponseTimeService::REPORT_HOURS`/`DEFAULT_LEG`/
+            // `DEFAULT_SOURCE` for why those particular defaults.
+            'responseTime' => Bouy::getInstance()->getResponseTime()->summaryForRange(
+                ResponseTimeService::DEFAULT_LEG,
+                ResponseTimeService::DEFAULT_SOURCE,
+                (clone $now)->modify('-' . ResponseTimeService::REPORT_HOURS . ' hours'),
+                $now,
+            ),
+            'uptime' => [
+                'percent' => Bouy::getInstance()->getDowntime()->uptimePercent(
+                    (clone $now)->modify('-' . self::UPTIME_WINDOW_DAYS . ' days'),
+                    $now,
+                ),
+            ],
+            'checkedAt' => $now->format(DateTime::ATOM),
         ];
     }
 
@@ -105,6 +134,33 @@ class StatusService extends Component {
         }
 
         return $report;
+    }
+
+    /**
+     * Diffs Craft's own version plus every installed plugin's against
+     * `bouy_maintenance_versions`, and writes one `software` batch row
+     * for whatever actually changed — deliberately a separate pass from
+     * `_pluginsReport()` (which iterates the same plugin list) rather
+     * than entangled into it: that method's job is building the report
+     * body handed back to Harbour, not detecting maintenance events as a
+     * side effect of doing so.
+     *
+     * @return void
+     */
+    private function recordMaintenanceEvents(): void {
+        $maintenanceEvents = Bouy::getInstance()->getMaintenanceEvents();
+        $now = new DateTime();
+        $components = [];
+
+        $craftDiff = $maintenanceEvents->diff('craft', 'craft', Craft::$app->getVersion());
+        if ($craftDiff !== null) $components[] = $craftDiff;
+
+        foreach (Craft::$app->getPlugins()->getAllPlugins() as $handle => $plugin) {
+            $pluginDiff = $maintenanceEvents->diff('plugin', $handle, $plugin->getVersion());
+            if ($pluginDiff !== null) $components[] = $pluginDiff;
+        }
+
+        $maintenanceEvents->recordBatch('software', $components, $now);
     }
 
     /**

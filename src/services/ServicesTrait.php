@@ -30,7 +30,11 @@ trait ServicesTrait {
                 'status' => StatusService::class,
                 'alert' => AlertService::class,
                 'incidents' => IncidentsService::class,
+                'downtime' => DowntimeService::class,
+                'maintenanceEvents' => MaintenanceEventsService::class,
                 'packages' => PackagesService::class,
+                'platform' => PlatformService::class,
+                'requestVolume' => RequestVolumeService::class,
                 'responseTime' => ResponseTimeService::class,
                 'sourcePreview' => SourcePreviewService::class,
             ],
@@ -66,10 +70,38 @@ trait ServicesTrait {
     }
 
     /**
+     * @return DowntimeService
+     */
+    public function getDowntime(): DowntimeService {
+        return $this->get('downtime');
+    }
+
+    /**
+     * @return MaintenanceEventsService
+     */
+    public function getMaintenanceEvents(): MaintenanceEventsService {
+        return $this->get('maintenanceEvents');
+    }
+
+    /**
      * @return PackagesService
      */
     public function getPackages(): PackagesService {
         return $this->get('packages');
+    }
+
+    /**
+     * @return PlatformService
+     */
+    public function getPlatform(): PlatformService {
+        return $this->get('platform');
+    }
+
+    /**
+     * @return RequestVolumeService
+     */
+    public function getRequestVolume(): RequestVolumeService {
+        return $this->get('requestVolume');
     }
 
     /**

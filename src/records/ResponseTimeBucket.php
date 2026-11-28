@@ -19,14 +19,17 @@ use digitalastronaut\craftbouy\helpers\Table;
 /**
  * Class ResponseTimeBucket
  *
- * One row per fixed-width time window (see `ResponseTimeService::
- * BUCKET_MINUTES`), aggregating every real site request that finished
- * inside it. `ResponseTimeService::recordRequest()` is the only place
- * rows here are ever written, via a single atomic upsert.
+ * One row per (fixed-width time window, leg, source) — see
+ * `ResponseTimeService::BUCKET_MINUTES`/`LEG_BIN_EDGES_MS` — aggregating
+ * every timing sample that landed in it. `ResponseTimeService::
+ * recordLeg()` is the only place rows here are ever written, via a
+ * single atomic upsert.
  *
  * @property int $id
  * @property string $bucketStart
  * @property int $resolutionMinutes
+ * @property string $leg
+ * @property string $source
  * @property int $sampleCount
  * @property int $totalMs
  * @property int $minMs

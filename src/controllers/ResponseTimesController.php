@@ -21,6 +21,7 @@ use digitalastronaut\craftbouy\services\ResponseTimeService;
 
 use DateTime;
 use DateTimeZone;
+use yii\web\BadRequestHttpException;
 use yii\web\UnauthorizedHttpException;
 
 /**
@@ -44,7 +45,13 @@ class ResponseTimesController extends Controller {
      * REPORT_HOURS` when either is omitted preserves this endpoint's
      * original "last 24h" behavior exactly, so existing callers that
      * never pass a range see no change beyond the added
-     * `resolutionMinutes` key.
+     * `resolutionMinutes` key. Also accepts optional `leg`/`source`
+     * params (default `ResponseTimeService::DEFAULT_LEG`/`DEFAULT_SOURCE`
+     * — `fullLoad`/`rum`, the closest match to what this endpoint always
+     * reported before timing was broken out into legs), so an existing
+     * caller that never passes either keeps seeing the same kind of
+     * "whole page view" number it always did, just sourced from real
+     * visitors instead of only PHP's own wall-clock time.
      *
      * @return Response
      * @throws UnauthorizedHttpException
@@ -56,13 +63,21 @@ class ResponseTimesController extends Controller {
 
         $end = $this->_dateParam('end') ?? DateTimeHelper::currentUTCDateTime();
         $start = $this->_dateParam('start') ?? (clone $end)->modify('-' . ResponseTimeService::REPORT_HOURS . ' hours');
+        $leg = $this->request->getQueryParam('leg', ResponseTimeService::DEFAULT_LEG);
+        $source = $this->request->getQueryParam('source', ResponseTimeService::DEFAULT_SOURCE);
 
-        $report = Bouy::getInstance()->getResponseTime()->getReportForRange($start, $end);
+        if (!isset(ResponseTimeService::LEG_BIN_EDGES_MS[$leg])) {
+            throw new BadRequestHttpException("Unknown leg: {$leg}");
+        }
+
+        $report = Bouy::getInstance()->getResponseTime()->getReportForRange($leg, $source, $start, $end);
 
         return $this->asJson([
             'buckets' => $report['points'],
             'resolutionMinutes' => $report['resolutionMinutes'],
-            'binEdgesMs' => ResponseTimeService::BIN_EDGES_MS,
+            'binEdgesMs' => $report['binEdgesMs'],
+            'leg' => $leg,
+            'source' => $source,
         ]);
     }
 

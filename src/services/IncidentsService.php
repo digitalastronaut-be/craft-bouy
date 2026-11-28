@@ -24,6 +24,7 @@ use digitalastronaut\craftbouy\records\IncidentOccurrenceBucket;
 
 use DateTime;
 use DateTimeZone;
+use InvalidArgumentException;
 use Throwable;
 use yii\db\Expression;
 use yii\db\JsonExpression;
@@ -89,6 +90,33 @@ class IncidentsService extends Component {
     public const STATUS_QUIET = 'quiet';
     public const STATUS_DECLINING = 'declining';
     public const STATUS_ONGOING = 'ongoing';
+
+    /**
+     * The *resolution* axis a human sets — deliberately not named
+     * `STATUS_*` like the activity-trend constants just above: those
+     * describe whether a bug is currently firing a lot or dying down
+     * (`statusFor()`'s own `'status'` key on `getReport()`'s payload),
+     * this describes whether anyone's dealt with it. Two unrelated
+     * three/five-way axes that happen to share the word "status" is
+     * exactly the kind of thing worth a distinct name instead of
+     * overloading one.
+     *
+     * `RESOLUTION_STATUS_IGNORED` exists for a bug with no feasible
+     * fix — a DB transaction failing once or twice a month is a real
+     * 500, but not one worth chasing most of the time — that
+     * `recordOccurrence()`'s auto-reopen-on-reoccurrence (see that
+     * method) would otherwise keep flipping back to Unresolved on
+     * every recurrence, defeating the point of marking it at all.
+     */
+    public const RESOLUTION_STATUS_UNRESOLVED = 'unresolved';
+    public const RESOLUTION_STATUS_RESOLVED = 'resolved';
+    public const RESOLUTION_STATUS_IGNORED = 'ignored';
+
+    public const array RESOLUTION_STATUSES = [
+        self::RESOLUTION_STATUS_UNRESOLVED,
+        self::RESOLUTION_STATUS_RESOLVED,
+        self::RESOLUTION_STATUS_IGNORED,
+    ];
 
     /**
      * Thresholds `statusFor()` classifies against — see that method for
@@ -157,6 +185,7 @@ class IncidentsService extends Component {
                 'occurrenceCount' => 1,
                 'firstOccurredAt' => $occurredAtForDb,
                 'lastOccurredAt' => $occurredAtForDb,
+                'resolutionStatus' => self::RESOLUTION_STATUS_UNRESOLVED,
             ],
             [
                 'occurrenceCount' => new Expression('[[occurrenceCount]] + 1'),
@@ -168,10 +197,28 @@ class IncidentsService extends Component {
                 'recentOccurrences' => $recentOccurrencesParam,
                 'lastOccurredAt' => $occurredAtForDb,
                 // A fresh occurrence always means this is happening again —
-                // auto-unresolves a fingerprint a human previously marked
-                // fixed via `setResolved()`, the same way Sentry and
-                // similar error trackers behave.
-                'resolvedAt' => null,
+                // auto-reopens a fingerprint a human previously marked
+                // Resolved via `setResolutionStatus()`, the same way
+                // Sentry and similar error trackers behave. Deliberately
+                // *not* applied to Ignored — a bug marked Ignored (no
+                // feasible fix) is expected to keep recurring, so
+                // reoccurring is never itself a reason to flip it back;
+                // only a human re-opening it from the dropdown does that.
+                //
+                // Both expressions below read `[[resolutionStatus]]` as
+                // it stood *before* this statement — MySQL evaluates
+                // `ON DUPLICATE KEY UPDATE` assignments left to right, so
+                // `resolvedAt`'s own check has to run before
+                // `resolutionStatus`'s reassignment overwrites the value
+                // it's checking.
+                'resolvedAt' => new Expression(
+                    'IF([[resolutionStatus]] = :wasResolvedForDate, NULL, [[resolvedAt]])',
+                    [':wasResolvedForDate' => self::RESOLUTION_STATUS_RESOLVED],
+                ),
+                'resolutionStatus' => new Expression(
+                    'IF([[resolutionStatus]] = :wasResolvedForStatus, :reopenedStatus, [[resolutionStatus]])',
+                    [':wasResolvedForStatus' => self::RESOLUTION_STATUS_RESOLVED, ':reopenedStatus' => self::RESOLUTION_STATUS_UNRESOLVED],
+                ),
             ],
         )->execute();
 
@@ -183,7 +230,7 @@ class IncidentsService extends Component {
     }
 
     /**
-     * @return array<int, array{fingerprint: string, exceptionClass: string, file: string, line: int, message: string, stackTrace: string|null, codePreview: array|null, statusCode: int, url: string|null, requestMethod: string|null, occurrenceCount: int, firstOccurredAt: string, lastOccurredAt: string, resolvedAt: string|null, recentOccurrences: array<int, array{occurredAt: string, userAgent: string|null}>, occurrenceTrend: array<int, array{date: string, count: int}>, status: string}>
+     * @return array<int, array{fingerprint: string, exceptionClass: string, file: string, line: int, message: string, stackTrace: string|null, codePreview: array|null, statusCode: int, url: string|null, requestMethod: string|null, occurrenceCount: int, firstOccurredAt: string, lastOccurredAt: string, resolvedAt: string|null, resolutionStatus: string, recentOccurrences: array<int, array{occurredAt: string, userAgent: string|null}>, occurrenceTrend: array<int, array{date: string, count: int}>, status: string}>
      */
     public function getReport(): array {
         $incidents = Incident::find()
@@ -210,6 +257,7 @@ class IncidentsService extends Component {
             'firstOccurredAt' => $incident->firstOccurredAt,
             'lastOccurredAt' => $incident->lastOccurredAt,
             'resolvedAt' => $incident->resolvedAt,
+            'resolutionStatus' => $incident->resolutionStatus,
             // Newest first — the ring buffer itself is appended oldest to
             // newest, but a human reading "recent requests" wants the
             // latest hit at the top.
@@ -220,21 +268,29 @@ class IncidentsService extends Component {
     }
 
     /**
-     * Marks a fingerprint resolved or unresolved — the only place
-     * `resolvedAt` is ever written from outside `recordOccurrence()`'s own
-     * auto-unresolve-on-reoccurrence. Called from `IncidentsController::
-     * actionResolve()`, Harbour's one write call against Bouy.
+     * Sets a fingerprint's resolution status — the only place
+     * `resolutionStatus`/`resolvedAt` are ever written from outside
+     * `recordOccurrence()`'s own auto-reopen-on-reoccurrence. Called from
+     * `IncidentsController::actionSetResolutionStatus()`, Harbour's one
+     * write call against Bouy.
      *
      * @param string $fingerprint
-     * @param bool $resolved
+     * @param string $resolutionStatus One of `RESOLUTION_STATUSES`.
      * @return bool Whether a matching incident was found.
      */
-    public function setResolved(string $fingerprint, bool $resolved): bool {
+    public function setResolutionStatus(string $fingerprint, string $resolutionStatus): bool {
+        if (!in_array($resolutionStatus, self::RESOLUTION_STATUSES, true)) {
+            throw new InvalidArgumentException("Unknown incident resolution status: {$resolutionStatus}");
+        }
+
         $incident = Incident::find()->where(['fingerprint' => $fingerprint])->one();
 
         if ($incident === null) return false;
 
-        $incident->resolvedAt = $resolved ? Db::prepareDateForDb(DateTimeHelper::currentUTCDateTime()) : null;
+        $incident->resolutionStatus = $resolutionStatus;
+        $incident->resolvedAt = $resolutionStatus === self::RESOLUTION_STATUS_RESOLVED
+            ? Db::prepareDateForDb(DateTimeHelper::currentUTCDateTime())
+            : null;
 
         return $incident->save(false);
     }
@@ -418,7 +474,7 @@ class IncidentsService extends Component {
      * Always writes at the raw (minute) tier — `rollupMinuteToHourly()`/
      * `rollupHourlyToDaily()` promote it to coarser tiers later, the same
      * "always record at the finest resolution" shape
-     * `ResponseTimeService::recordRequest()` uses.
+     * `ResponseTimeService::recordLeg()` uses.
      *
      * @param int $incidentId
      * @param DateTime $occurredAt

@@ -99,8 +99,37 @@ class PackagesService extends Component {
             return $package;
         }, $packages);
 
+        $detectedAt = DateTimeHelper::currentUTCDateTime();
+
+        // One `MaintenanceEventsService::diff()` call per installed
+        // package — a no-op (beyond refreshing the version cache) for
+        // the overwhelming majority whose version hasn't moved since the
+        // last daily refresh. Composer and npm stay two separate batches
+        // (and so two separate chart dots) even though they share this
+        // same `$detectedAt`, matching how they're already kept visually
+        // distinct everywhere else in Harbour's Software tab.
+        $maintenanceEvents = Bouy::getInstance()->getMaintenanceEvents();
+        $composerDiffs = [];
+        $npmDiffs = [];
+
+        foreach ($packages as $package) {
+            $category = $package['ecosystem'] === self::ECOSYSTEM_COMPOSER ? 'composer' : 'npm';
+            $diff = $maintenanceEvents->diff($category, $package['name'], $package['version']);
+
+            if ($diff === null) continue;
+
+            if ($category === 'composer') {
+                $composerDiffs[] = $diff;
+            } else {
+                $npmDiffs[] = $diff;
+            }
+        }
+
+        $maintenanceEvents->recordBatch('composer', $composerDiffs, $detectedAt);
+        $maintenanceEvents->recordBatch('npm', $npmDiffs, $detectedAt);
+
         $report = ['packages' => $packages];
-        $refreshedAt = Db::prepareDateForDb(DateTimeHelper::currentUTCDateTime());
+        $refreshedAt = Db::prepareDateForDb($detectedAt);
         // Wrapped explicitly for the same reason `IncidentsService::
         // recordOccurrence()` wraps its own JSON columns before an
         // `upsert()` call — the query builder's automatic JSON typecast
@@ -130,7 +159,14 @@ class PackagesService extends Component {
             ->where(['id' => 1])
             ->one();
 
-        if ($row === false || $row['report'] === null) return ['packages' => []];
+        // `craft\db\Query::one()` returns `null` (not Yii2's own `false`)
+        // when nothing matches — "Be more like Yii 2.1", per that
+        // method's own comment — unlike every other `one()` call in this
+        // plugin, which goes through `ActiveQuery` and so was never at
+        // risk of this mismatch. No row yet means `refresh()` hasn't run
+        // for this site at all (e.g. right after a fresh install, before
+        // the first daily cron tick), not an error.
+        if ($row === null || $row['report'] === null) return ['packages' => []];
 
         $report = Json::decode($row['report']);
 
@@ -149,31 +185,65 @@ class PackagesService extends Component {
      * `severityFor()` for why a missing severity is never assumed
      * critical.
      *
-     * @return array{vulnerablePackageCount: int, criticalVulnerabilityCount: int, outdatedDirectCount: int}
+     * @return array{vulnerablePackageCount: int, vulnerabilityCount: int, criticalVulnerabilityCount: int, outdatedDirectCount: int, updateCounts: array{major: int, minor: int, patch: int}, severityCounts: array{critical: int, high: int, medium: int, low: int, unknown: int}}
      */
     public function getSummaryCounts(): array {
         $packages = $this->getReport()['packages'];
 
         $vulnerablePackageCount = 0;
+        $vulnerabilityCount = 0;
         $criticalVulnerabilityCount = 0;
         $outdatedDirectCount = 0;
+        $updateCounts = ['major' => 0, 'minor' => 0, 'patch' => 0];
+        $severityCounts = ['critical' => 0, 'high' => 0, 'medium' => 0, 'low' => 0, 'unknown' => 0];
 
         foreach ($packages as $package) {
             $vulnerabilities = $package['vulnerabilities'] ?? [];
 
             if (!empty($vulnerabilities)) $vulnerablePackageCount++;
 
+            $vulnerabilityCount += \count($vulnerabilities);
+
             foreach ($vulnerabilities as $vulnerability) {
-                if (($vulnerability['severity'] ?? null) === 'critical') $criticalVulnerabilityCount++;
+                $severity = $vulnerability['severity'] ?? null;
+
+                if ($severity === 'critical') $criticalVulnerabilityCount++;
+
+                $severityCounts[$this->normalizeSeverity($severity)]++;
             }
 
-            if ($this->isOutdatedDirect($package)) $outdatedDirectCount++;
+            if ($this->isOutdatedDirect($package)) {
+                $outdatedDirectCount++;
+                $updateCounts[$this->updateKind($package['version'], $package['latestVersion'])]++;
+            }
         }
 
         return [
             'vulnerablePackageCount' => $vulnerablePackageCount,
+            // Total vulnerability *instances* across every package, not
+            // the count of distinct affected packages above — a package
+            // with 3 OSV advisories counts as 3 here, 1 there. Harbour's
+            // element-index "Vulnerabilities" column adds this to the
+            // platform (PHP/database) count for its own total.
+            'vulnerabilityCount' => $vulnerabilityCount,
             'criticalVulnerabilityCount' => $criticalVulnerabilityCount,
             'outdatedDirectCount' => $outdatedDirectCount,
+            // Craft itself and every installed plugin are already rows in
+            // `$packages` too (composer packages like any other — see
+            // `refresh()`'s merge of Craft's own update feed onto the
+            // matching row), so this single pass is the whole picture:
+            // Harbour's element-index "Updates" column reads this
+            // directly rather than separately walking the status
+            // payload's `craft`/`plugins` update feed, which would both
+            // double-count these same rows and still miss every plain
+            // (non-plugin) composer/npm dependency.
+            'updateCounts' => $updateCounts,
+            // Same five-tier vocabulary `Bouy\PlatformService::
+            // vulnerabilitySummary()` already uses for NVD's own severity
+            // counts, so Harbour can merge both sources into one combined
+            // breakdown for its "Vulnerabilities" column's severity range
+            // without the two disagreeing on a tier's name.
+            'severityCounts' => $severityCounts,
         ];
     }
 
@@ -185,6 +255,53 @@ class PackagesService extends Component {
         if (!$package['direct'] || $package['latestVersion'] === null) return false;
 
         return version_compare($package['latestVersion'], $package['version'], '>');
+    }
+
+    /**
+     * Whether the jump from `$installed` to `$latest` is a major, minor,
+     * or patch bump — same first-differing-segment classification
+     * Harbour's `MonitorsController::packageUpdateKind()` applies when
+     * rendering a single package row's own badge, just computed here so
+     * `getSummaryCounts()` can fold a pre-counted total into the status
+     * payload every poll already carries, rather than Harbour needing a
+     * live per-row call just to classify what it already has an
+     * aggregate count for. Both `$installed` and `$latest` have already
+     * been through `stripVPrefix()` by the time a stored report reaches
+     * here (see `refresh()`), so no `v`-prefix handling is needed.
+     *
+     * @param string $installed
+     * @param string $latest
+     * @return string One of `'major'`, `'minor'`, `'patch'`.
+     */
+    private function updateKind(string $installed, string $latest): string {
+        $installedParts = explode('.', $installed);
+        $latestParts = explode('.', $latest);
+
+        if ((int) ($latestParts[0] ?? 0) !== (int) ($installedParts[0] ?? 0)) return 'major';
+        if ((int) ($latestParts[1] ?? 0) !== (int) ($installedParts[1] ?? 0)) return 'minor';
+
+        return 'patch';
+    }
+
+    /**
+     * Normalizes `severityFor()`'s own OSV vocabulary (`low`/`moderate`/
+     * `high`/`critical`, or `null` for whatever it couldn't classify)
+     * onto the same five-tier vocabulary `Bouy\PlatformService::
+     * vulnerabilitySummary()` already uses for NVD's — just `moderate`
+     * renamed to `medium`, so `getSummaryCounts()` and Harbour's merge of
+     * both sources never disagree on a tier's name.
+     *
+     * @param string|null $severity
+     * @return string One of `'critical'`, `'high'`, `'medium'`, `'low'`, `'unknown'`.
+     */
+    private function normalizeSeverity(?string $severity): string {
+        return match ($severity) {
+            'critical' => 'critical',
+            'high' => 'high',
+            'moderate' => 'medium',
+            'low' => 'low',
+            default => 'unknown',
+        };
     }
 
     /**
