@@ -31,6 +31,7 @@ trait ServicesTrait {
                 'alert' => AlertService::class,
                 'incidents' => IncidentsService::class,
                 'downtime' => DowntimeService::class,
+                'housekeeping' => HousekeepingService::class,
                 'maintenanceEvents' => MaintenanceEventsService::class,
                 'packages' => PackagesService::class,
                 'platform' => PlatformService::class,
@@ -74,6 +75,13 @@ trait ServicesTrait {
      */
     public function getDowntime(): DowntimeService {
         return $this->get('downtime');
+    }
+
+    /**
+     * @return HousekeepingService
+     */
+    public function getHousekeeping(): HousekeepingService {
+        return $this->get('housekeeping');
     }
 
     /**

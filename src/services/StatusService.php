@@ -90,6 +90,15 @@ class StatusService extends Component {
                 ),
             ],
             'checkedAt' => $now->format(DateTime::ATOM),
+            // Lets Harbour refuse to interpret the rest of this payload when
+            // it's talking to a Bouy whose contract it doesn't understand —
+            // see `Bouy::API_VERSION`'s own docblock and `contracts/bouy-harbour/`
+            // at the repo root, rather than parsing a shape it can't trust and
+            // rendering a blank/wrong chart.
+            'bouy' => [
+                'version' => Bouy::getInstance()->getVersion(),
+                'apiVersion' => Bouy::API_VERSION,
+            ],
         ];
     }
 

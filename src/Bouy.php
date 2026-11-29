@@ -33,6 +33,19 @@ class Bouy extends Plugin {
     use ServicesTrait;
     use PluginTrait;
 
+    /**
+     * The shape of everything this plugin sends to or accepts from Harbour —
+     * `actions/bouy/status`'s own `bouy.apiVersion` key, and every other
+     * `actions/bouy/*` endpoint, all of which ship together from this same
+     * release. Bumped whenever a required field is added, removed, renamed, or
+     * retyped on any endpoint — see `contracts/bouy-harbour/README.md` at the
+     * repo root for the exact rule and the versioned schemas it bumps against.
+     * Independent of `$schemaVersion` above (that's the database schema) and of
+     * this plugin's own composer/semver version (a release can ship with no
+     * contract change at all).
+     */
+    public const int API_VERSION = 1;
+
     public string $schemaVersion = '1.0.0';
     public bool $hasCpSettings = true;
     public bool $hasCpSection = false;

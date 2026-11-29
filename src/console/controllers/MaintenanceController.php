@@ -20,15 +20,34 @@ use yii\console\ExitCode;
 /**
  * Class MaintenanceController
  *
- * Intended to run on a daily cron: `php craft bouy/maintenance/prune`.
- * Keeps the incidents table (bounded by distinct bugs already, but stale
- * resolved-by-deploy ones shouldn't accumulate forever), the response-time
- * buckets table, the request buckets table, and the slower two tiers of
- * the incident-occurrence buckets table (all bounded by time, via tiered
- * rollup rather than a hard cutoff — see `ResponseTimeService::
- * rollupRawToHourly()`/`rollupHourlyToDaily()`, `RequestVolumeService`'s
- * own pair, and `IncidentsService::rollupHourlyToDaily()`) from growing
- * without limit.
+ * No longer the only way these four tasks run — `HousekeepingService::
+ * maybeRun()` now triggers all four on its own, keyed off "last ran at"
+ * timestamps kept in Craft's cache, piggybacking ordinary site/CP traffic
+ * the same way `craft\services\Gc` piggybacks on Craft's own request
+ * cycle. This controller stays in place for anyone who'd still rather
+ * wire up a conventional cron — e.g. a low-traffic site that can't rely
+ * on requests arriving often enough, or just a preference for an
+ * explicit, guaranteed cadence — and for `actionRollupRecent()`'s case,
+ * manually forcing a run.
+ *
+ * `actionPrune()` and `actionRollupRecent()` delegate to
+ * `HousekeepingService::prune()`/`rollupRecent()` rather than calling the
+ * lower-level services directly, so this command and the automatic
+ * trigger can never drift apart; `actionRefreshDependencies()`/
+ * `actionRefreshPlatform()` call `PackagesService::refresh()`/
+ * `PlatformService::refresh()` directly and synchronously (unlike the
+ * automatic trigger, which pushes `RefreshDependenciesJob`/
+ * `RefreshPlatformJob` to the queue instead) since a cron invocation has
+ * no visitor's page load to avoid blocking.
+ *
+ * `actionPrune()` keeps the incidents table (bounded by distinct bugs
+ * already, but stale resolved-by-deploy ones shouldn't accumulate
+ * forever), the response-time buckets table, the request buckets table,
+ * and the slower two tiers of the incident-occurrence buckets table (all
+ * bounded by time, via tiered rollup rather than a hard cutoff — see
+ * `ResponseTimeService::rollupRawToHourly()`/`rollupHourlyToDaily()`,
+ * `RequestVolumeService`'s own pair, and `IncidentsService::
+ * rollupHourlyToDaily()`) from growing without limit.
  *
  * The incident-occurrence buckets' *raw* (minute-wide) tier is handled
  * separately, by `actionRollupRecent()` — see that method for why a daily
@@ -45,21 +64,15 @@ class MaintenanceController extends Controller {
      * @return int
      */
     public function actionPrune(): int {
-        $rolledUpHourly = Bouy::getInstance()->getResponseTime()->rollupRawToHourly();
-        $rolledUpDaily = Bouy::getInstance()->getResponseTime()->rollupHourlyToDaily();
-        $rolledUpRequestsHourly = Bouy::getInstance()->getRequestVolume()->rollupRawToHourly();
-        $rolledUpRequestsDaily = Bouy::getInstance()->getRequestVolume()->rollupHourlyToDaily();
-        $rolledUpIncidentsDaily = Bouy::getInstance()->getIncidents()->rollupHourlyToDaily();
-        $prunedIncidents = Bouy::getInstance()->getIncidents()->pruneOld();
-        $prunedOccurrenceBuckets = Bouy::getInstance()->getIncidents()->pruneOldOccurrenceBuckets();
+        $counts = Bouy::getInstance()->getHousekeeping()->prune();
 
-        $this->stdout(sprintf("Rolled up %d raw response-time bucket(s) into hourly buckets\n", $rolledUpHourly));
-        $this->stdout(sprintf("Rolled up %d hourly response-time bucket(s) into daily buckets\n", $rolledUpDaily));
-        $this->stdout(sprintf("Rolled up %d raw request bucket(s) into hourly buckets\n", $rolledUpRequestsHourly));
-        $this->stdout(sprintf("Rolled up %d hourly request bucket(s) into daily buckets\n", $rolledUpRequestsDaily));
-        $this->stdout(sprintf("Rolled up %d hourly incident-occurrence bucket(s) into daily buckets\n", $rolledUpIncidentsDaily));
-        $this->stdout(sprintf("Pruned %d old incident(s)\n", $prunedIncidents));
-        $this->stdout(sprintf("Pruned %d old incident-occurrence bucket(s)\n", $prunedOccurrenceBuckets));
+        $this->stdout(sprintf("Rolled up %d raw response-time bucket(s) into hourly buckets\n", $counts['responseTimeHourly']));
+        $this->stdout(sprintf("Rolled up %d hourly response-time bucket(s) into daily buckets\n", $counts['responseTimeDaily']));
+        $this->stdout(sprintf("Rolled up %d raw request bucket(s) into hourly buckets\n", $counts['requestsHourly']));
+        $this->stdout(sprintf("Rolled up %d hourly request bucket(s) into daily buckets\n", $counts['requestsDaily']));
+        $this->stdout(sprintf("Rolled up %d hourly incident-occurrence bucket(s) into daily buckets\n", $counts['incidentsDaily']));
+        $this->stdout(sprintf("Pruned %d old incident(s)\n", $counts['incidentsPruned']));
+        $this->stdout(sprintf("Pruned %d old incident-occurrence bucket(s)\n", $counts['occurrenceBucketsPruned']));
 
         return ExitCode::OK;
     }
@@ -77,7 +90,7 @@ class MaintenanceController extends Controller {
      * @return int
      */
     public function actionRollupRecent(): int {
-        $rolledUpHourly = Bouy::getInstance()->getIncidents()->rollupMinuteToHourly();
+        $rolledUpHourly = Bouy::getInstance()->getHousekeeping()->rollupRecent();
 
         $this->stdout(sprintf("Rolled up %d raw incident-occurrence bucket(s) into hourly buckets\n", $rolledUpHourly));
 
@@ -85,13 +98,15 @@ class MaintenanceController extends Controller {
     }
 
     /**
-     * Intended for a daily cron, same cadence as `actionPrune()`:
-     * `php craft bouy/maintenance/refresh-dependencies`. The only trigger
-     * for `PackagesService::refresh()` — OSV/Packagist/npm are never
-     * queried from a web request, only from this command, so `getReport()`/
+     * For anyone still wiring up a conventional cron, same cadence as
+     * `actionPrune()`: `php craft bouy/maintenance/refresh-dependencies`.
+     * Otherwise `PackagesService::refresh()` runs the same way this calls
+     * it, just queued (via `RefreshDependenciesJob`) rather than inline —
+     * see `HousekeepingService`. Either way, OSV/Packagist/npm are never
+     * queried from the request that reads the result back: `getReport()`/
      * `getSummaryCounts()` (read by `actions/bouy/packages` and
-     * `StatusService::getReport()` respectively) are always serving
-     * whatever this last wrote.
+     * `StatusService::getReport()` respectively) only ever serve whatever
+     * the last run of either path wrote.
      *
      * @return int
      */
@@ -111,12 +126,14 @@ class MaintenanceController extends Controller {
     }
 
     /**
-     * Intended for a daily cron, same cadence as `actionRefreshDependencies()`:
-     * `php craft bouy/maintenance/refresh-platform`. The only trigger for
-     * `PlatformService::refresh()` — endoflife.date/NVD are never queried
-     * from a web request, only from this command, so `getReport()` (read
-     * by `actions/bouy/platform`) is always serving whatever this last
-     * wrote.
+     * For anyone still wiring up a conventional cron, same cadence as
+     * `actionRefreshDependencies()`: `php craft bouy/maintenance/refresh-platform`.
+     * Otherwise `PlatformService::refresh()` runs the same way this calls
+     * it, just queued (via `RefreshPlatformJob`) rather than inline — see
+     * `HousekeepingService`. Either way, endoflife.date/NVD are never
+     * queried from the request that reads the result back: `getReport()`
+     * (read by `actions/bouy/platform`) only ever serves whatever the
+     * last run of either path wrote.
      *
      * @return int
      */

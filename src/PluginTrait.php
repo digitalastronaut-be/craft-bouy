@@ -38,8 +38,30 @@ trait PluginTrait {
     protected function registerEvents(): void {
         $this->registerErrorHandling();
         $this->registerResponseTimeTracking();
+        $this->maybeRunHousekeeping();
 
         if (Craft::$app->request->isCpRequest) $this->registerCpEvents();
+    }
+
+    /**
+     * Gives `HousekeepingService::maybeRun()` a chance to run its four
+     * overdue tasks on this request — see that class for why this is a
+     * direct, synchronous call made from here (during this plugin's own
+     * `init()`) rather than something registered on a later event.
+     * Skipped for console requests: `craft\console\Request::
+     * getIsConsoleRequest()` only exists so this doesn't needlessly fire
+     * on every single invocation of an unrelated console command, not
+     * because console traffic wouldn't otherwise be a fine trigger too
+     * — `MaintenanceController` remains this plugin's own console
+     * entry point for anyone who'd still rather wire up a conventional
+     * cron.
+     *
+     * @return void
+     */
+    protected function maybeRunHousekeeping(): void {
+        if (Craft::$app->getRequest()->getIsConsoleRequest()) return;
+
+        Bouy::getInstance()->getHousekeeping()->maybeRun();
     }
 
     /**
