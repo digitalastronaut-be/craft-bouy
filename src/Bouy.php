@@ -37,14 +37,18 @@ class Bouy extends Plugin {
      * The shape of everything this plugin sends to or accepts from Harbour —
      * `actions/bouy/status`'s own `bouy.apiVersion` key, and every other
      * `actions/bouy/*` endpoint, all of which ship together from this same
-     * release. Bumped whenever a required field is added, removed, renamed, or
-     * retyped on any endpoint — see `contracts/bouy-harbour/README.md` at the
-     * repo root for the exact rule and the versioned schemas it bumps against.
-     * Independent of `$schemaVersion` above (that's the database schema) and of
-     * this plugin's own composer/semver version (a release can ship with no
-     * contract change at all).
+     * release. `x.y.z`: `x` is the breaking-shape generation — it's the one
+     * that has to match a `contracts/bouy-harbour/v{x}/` directory, and the
+     * one `Harbour::SUPPORTED_BOUY_API_VERSIONS` checks against (see that
+     * constant's own docblock); `y`/`z` are free to bump for a purely
+     * additive/non-breaking revision within the same generation, without
+     * requiring a new `v{x+1}/` directory or a Harbour release to catch up.
+     * See `contracts/bouy-harbour/README.md` at the repo root for the exact
+     * rule on what forces `x` to bump. Independent of `$schemaVersion` above
+     * (that's the database schema) and of this plugin's own composer/semver
+     * version (a release can ship with no contract change at all).
      */
-    public const int API_VERSION = 1;
+    public const string API_VERSION = '1.0.0';
 
     public string $schemaVersion = '1.0.0';
     public bool $hasCpSettings = true;
