@@ -109,7 +109,7 @@ class PlatformService extends Component {
      * outbound call itself, same split `PackagesService::getReport()`
      * already keeps.
      *
-     * @return array{components: array<int, array{product: string, label: string, installedVersion: string, latestVersion: string|null, cycle: string|null, eol: string|false|null, status: string, vulnerabilities: array{count: int, criticalCount: int, highCount: int, mediumCount: int, lowCount: int, unknownCount: int, items: array<int, array{id: string, description: string|null, severity: string|null, score: float|null, url: string}>}}>}
+     * @return array{components: array<int, array{product: string, label: string, installedVersion: string, latestVersion: string|null, latestPatchVersion: string|null, cycle: string|null, eol: string|false|null, status: string, vulnerabilities: array{count: int, criticalCount: int, highCount: int, mediumCount: int, lowCount: int, unknownCount: int, items: array<int, array{id: string, description: string|null, severity: string|null, score: float|null, url: string}>}}>}
      */
     public function getReport(): array {
         $row = (new Query())
@@ -129,7 +129,7 @@ class PlatformService extends Component {
     /**
      * @param array{label: string, endOfLifeSlug: string, cpeVendor: string, cpeProduct: string} $product One of `PRODUCTS`' entries.
      * @param string $rawVersion `PHP_VERSION`, or the database's own raw (pre-`App::normalizeVersion()`) server version string.
-     * @return array{product: string, label: string, installedVersion: string, latestVersion: string|null, cycle: string|null, eol: string|false|null, status: string, vulnerabilities: array{count: int, criticalCount: int, highCount: int, mediumCount: int, lowCount: int, unknownCount: int, items: array<int, array{id: string, description: string|null, severity: string|null, score: float|null, url: string}>}}
+     * @return array{product: string, label: string, installedVersion: string, latestVersion: string|null, latestPatchVersion: string|null, cycle: string|null, eol: string|false|null, status: string, vulnerabilities: array{count: int, criticalCount: int, highCount: int, mediumCount: int, lowCount: int, unknownCount: int, items: array<int, array{id: string, description: string|null, severity: string|null, score: float|null, url: string}>}}
      */
     private function auditComponent(array $product, string $rawVersion): array {
         $version = $this->extractBaseVersion($rawVersion);
@@ -140,6 +140,7 @@ class PlatformService extends Component {
             'label' => $product['label'],
             'installedVersion' => $version,
             'latestVersion' => $endOfLife['latestVersion'] ?? null,
+            'latestPatchVersion' => $endOfLife['latestPatchVersion'] ?? null,
             'cycle' => $endOfLife['cycle'] ?? null,
             'eol' => $endOfLife['eol'] ?? null,
             'status' => $endOfLife['status'] ?? 'unknown',
@@ -183,7 +184,7 @@ class PlatformService extends Component {
      *
      * @param string $slug One of `PRODUCTS`' `endOfLifeSlug` values.
      * @param string $version As returned by `extractBaseVersion()`.
-     * @return array{cycle: string, latestVersion: string, eol: string|false, status: string}|null `null` if the product couldn't be fetched, or no matching cycle was found.
+     * @return array{cycle: string, latestVersion: string, latestPatchVersion: string, eol: string|false, status: string}|null `null` if the product couldn't be fetched, or no matching cycle was found.
      */
     private function endOfLifeInfo(string $slug, string $version): ?array {
         try {
@@ -230,6 +231,16 @@ class PlatformService extends Component {
         return [
             'cycle' => $cycle['cycle'],
             'latestVersion' => $latestVersion,
+            // Unlike `$latestVersion` above, this *is* `$cycle['latest']`
+            // — the newest release within the installed cycle only, e.g.
+            // 8.3.18 while 8.3.14 is installed and 8.4.2 is already out.
+            // Exists for Harbour's own per-component version-tracking
+            // setting (`phpVersionTracking`/`mysqlVersionTracking`):
+            // "patch" mode diffs against this field instead of
+            // `latestVersion`, so a newer major/minor line most hosting
+            // providers won't offer yet never shows as "needs an update"
+            // — only an actual same-line patch does.
+            'latestPatchVersion' => $cycle['latest'] ?? $version,
             'eol' => $eol,
             'status' => $this->eolStatus($eol),
         ];

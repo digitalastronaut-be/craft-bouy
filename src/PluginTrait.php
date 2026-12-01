@@ -56,9 +56,16 @@ trait PluginTrait {
      * entry point for anyone who'd still rather wire up a conventional
      * cron.
      *
+     * Also skipped while `!$this->isInstalled`: `craft\services\Plugins::
+     * installPlugin()` constructs this plugin (running `init()`, and thus
+     * this) *before* calling `Plugin::install()`, so on a brand-new
+     * install this would otherwise query `rollupRecent()`'s tables before
+     * the install migration has created them.
+     *
      * @return void
      */
     protected function maybeRunHousekeeping(): void {
+        if (!$this->isInstalled) return;
         if (Craft::$app->getRequest()->getIsConsoleRequest()) return;
 
         Bouy::getInstance()->getHousekeeping()->maybeRun();
