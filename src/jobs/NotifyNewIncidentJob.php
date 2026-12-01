@@ -53,7 +53,7 @@ class NotifyNewIncidentJob extends BaseJob {
                     'monitorUid' => $this->monitorUid,
                 ],
                 'headers' => [
-                    'Authorization' => 'Bearer ' . App::parseEnv($settings->harbourApiKey),
+                    'X-Harbour-Api-Key' => App::parseEnv($settings->harbourApiKey),
                 ],
                 'timeout' => 5,
             ]);

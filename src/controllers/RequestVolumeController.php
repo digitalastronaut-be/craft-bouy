@@ -49,7 +49,7 @@ class RequestVolumeController extends Controller {
      * @throws UnauthorizedHttpException
      */
     public function actionIndex(): Response {
-        if (!Bouy::getInstance()->getApiKey()->isValid($this->_bearerToken())) {
+        if (!Bouy::getInstance()->getApiKey()->isValidRequest($this->request)) {
             throw new UnauthorizedHttpException('Invalid or missing API key.');
         }
 
@@ -72,16 +72,5 @@ class RequestVolumeController extends Controller {
         $value = $this->request->getQueryParam($name);
 
         return $value !== null ? new DateTime($value, new DateTimeZone('UTC')) : null;
-    }
-
-    /**
-     * @return string|null
-     */
-    private function _bearerToken(): ?string {
-        $header = $this->request->getHeaders()->get('Authorization');
-
-        if ($header === null || !str_starts_with($header, 'Bearer ')) return null;
-
-        return substr($header, 7);
     }
 }

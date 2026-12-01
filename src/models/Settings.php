@@ -26,9 +26,10 @@ class Settings extends Model {
     public string $pluginName = 'Bouy';
 
     /**
-     * Shared secret Harbour must send as `Authorization: Bearer <apiKey>` when
-     * pulling this site's status report. Supports an environment variable
-     * reference (e.g. `$BOUY_API_KEY`) via `App::parseEnv()`.
+     * Shared secret Harbour must send on the `X-Bouy-Api-Key` header (see
+     * `services\ApiKeyService::HEADER`) when pulling this site's status
+     * report. Supports an environment variable reference (e.g.
+     * `$BOUY_API_KEY`) via `App::parseEnv()`.
      */
     public string $apiKey = '';
 
@@ -40,8 +41,8 @@ class Settings extends Model {
     public string $harbourUrl = '';
 
     /**
-     * Shared secret sent as `Authorization: Bearer <harbourApiKey>` when
-     * pinging Harbour. Supports an environment variable reference via
+     * Shared secret sent on the `X-Harbour-Api-Key` header when pinging
+     * Harbour. Supports an environment variable reference via
      * `App::parseEnv()`.
      */
     public string $harbourApiKey = '';

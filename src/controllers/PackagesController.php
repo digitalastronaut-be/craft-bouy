@@ -41,21 +41,10 @@ class PackagesController extends Controller {
      * @throws UnauthorizedHttpException
      */
     public function actionIndex(): Response {
-        if (!Bouy::getInstance()->getApiKey()->isValid($this->_bearerToken())) {
+        if (!Bouy::getInstance()->getApiKey()->isValidRequest($this->request)) {
             throw new UnauthorizedHttpException('Invalid or missing API key.');
         }
 
         return $this->asJson(Bouy::getInstance()->getPackages()->getReport());
-    }
-
-    /**
-     * @return string|null
-     */
-    private function _bearerToken(): ?string {
-        $header = $this->request->getHeaders()->get('Authorization');
-
-        if ($header === null || !str_starts_with($header, 'Bearer ')) return null;
-
-        return substr($header, 7);
     }
 }

@@ -14,6 +14,7 @@ namespace digitalastronaut\craftbouy\services;
 
 use craft\base\Component;
 use craft\helpers\App;
+use craft\web\Request;
 
 use digitalastronaut\craftbouy\Bouy;
 
@@ -30,6 +31,17 @@ use digitalastronaut\craftbouy\Bouy;
  */
 class ApiKeyService extends Component {
     /**
+     * The only header the key is ever read from. Deliberately not the
+     * standard `Authorization: Bearer ...` scheme — most shared hosts
+     * strip that header before PHP ever sees it unless `PassCGIHeaders`/
+     * `CGIPassAuth` is enabled, which an admin here has no control over
+     * on hosts they don't manage. A plain custom header isn't subject to
+     * that stripping. See `Monitor::getAuthHeaders()` on the Harbour
+     * side.
+     */
+    public const string HEADER = 'X-Bouy-Api-Key';
+
+    /**
      * @param string|null $provided
      * @return bool
      */
@@ -39,5 +51,16 @@ class ApiKeyService extends Component {
         if ($provided === null || $configured === '') return false;
 
         return hash_equals($configured, $provided);
+    }
+
+    /**
+     * What every controller action gated by the shared API key actually
+     * wants: read {@see HEADER} off the request and validate it.
+     *
+     * @param Request $request
+     * @return bool
+     */
+    public function isValidRequest(Request $request): bool {
+        return $this->isValid($request->getHeaders()->get(self::HEADER));
     }
 }
